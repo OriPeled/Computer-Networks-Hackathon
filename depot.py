@@ -161,6 +161,8 @@ def adjudicate_pair(first, second, stop_event):
         winner, rationale = judge(name0, text0, name1, text1, stop_event)
         res0 = RESULT_GRANTED if winner == 0 else RESULT_DENIED
         res1 = RESULT_GRANTED if winner == 1 else RESULT_DENIED
+        winner_name = name0 if winner == 0 else name1
+        print(f"Verdict ({name0} vs {name1}): GRANTED to {winner_name}")
     except Exception as e:
         print(f"Overseer error for ({name0}, {name1}): {e}")
         res0 = RESULT_UNAVAILABLE
