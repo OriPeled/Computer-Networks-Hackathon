@@ -1,11 +1,14 @@
 import json
 import time
-import urllib.error, urllib.request
+import urllib.error, urllib.request, urllib.parse
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import socket
 import threading
 import queue
+import select
+import os
+
 from protocol import (
     UDP_PORT,
     RESULT_GRANTED,
@@ -14,10 +17,9 @@ from protocol import (
     recv_petition, pack_verdict, pack_offer
 )
 
-# from Demos.win32cred_demo import target
-
 OVERSEER_IP = "172.30.0.1"
-OVERSEER_URL = "http://172.30.0.1:8000/adjudicate"
+OVERSEER_URL = os.environ.get("OVERSEER_URL", "http://172.30.0.1:8000/adjudicate")
+#OVERSEER_URL = "http://172.30.0.1:8000/adjudicate"
 DEPOT_NAME = "OfficeDepot"
 TCP_TIMEOUT = 10.0
 # don't sleep longer than terminals wanna wait
@@ -99,14 +101,17 @@ def handle_terminal(conn, addr, pending_queue):
         conn.close()
 
 def accept_terminals(tcp_sock, pending_queue, stop_event):
+    tcp_sock.settimeout(1.0)
     while not stop_event.is_set():
         try:
             conn, addr = tcp_sock.accept()
+        except (socket.timeout, TimeoutError):
+            continue
         except OSError as e:
             if stop_event.is_set():
                 break
             print(f"Accept error: {e}")
-            stop_event.wait(0.1)  # avoids busy-waiting if an error repeats
+            stop_event.wait(0.1)    # avoid busy-waiting if an error repeats
             continue
 
         t = threading.Thread(
@@ -117,24 +122,46 @@ def accept_terminals(tcp_sock, pending_queue, stop_event):
         t.start()
 
 
-def pair_petitions(pending_queue, stop_event):
-    while not stop_event.is_set():
-        first = pending_queue.get()
-        second = pending_queue.get()
+def is_socket_alive(conn):
+    """Return False if the Terminal already closed or reset the TCP connection."""
+    try:
+        readable, _, _ = select.select([conn], [], [], 0)
+        if readable:
+            return conn.recv(1, socket.MSG_PEEK) != b""
+        return True
+    except OSError:
+        return False
 
-        # in case Overseer stalls next pair
-        threading.Thread(
-            target=adjudicate_pair,
-            args=(first, second, stop_event),
-            daemon=True,
-        ).start()
+def pair_petitions(pending_queue, stop_event):
+    waiting = None
+    while not stop_event.is_set():
+        item = pending_queue.get()
+        if not is_socket_alive(item[0]):
+            item[0].close()
+            continue
+
+        if waiting is not None and not is_socket_alive(waiting[0]):
+            print(f"Dropping disconnected citizen {waiting[1]} from queue.")
+            waiting[0].close()
+            waiting = None
+
+        if waiting is None:
+            waiting = item
+        else:
+            first, second = waiting, item
+            waiting = None
+            threading.Thread(
+                target=adjudicate_pair,
+                args=(first, second, stop_event),
+                daemon=True,
+            ).start()
 
 def adjudicate_pair(first, second, stop_event):
     conn0, name0, text0 = first
     conn1, name1, text1 = second
 
     try:
-        winner, rationale = judge(text0, text1, stop_event)
+        winner, rationale = judge(name0, text0, name1, text1, stop_event)
         res0 = RESULT_GRANTED if winner == 0 else RESULT_DENIED
         res1 = RESULT_GRANTED if winner == 1 else RESULT_DENIED
     except Exception as e:
@@ -170,7 +197,7 @@ def http_error_handler(err, url, attempt, deadline, stop_event):
     last_err = RuntimeError(f"HTTP {err.code}: {err_msg}")
 
     if err.code == PERMANENT_REDIRECT and location:
-        return location, last_err
+        return urllib.parse.urljoin(url, location), last_err
 
     if (err.code in (TOO_MANY_REQUESTS, INTERNAL_SERVER_ERROR, BAD_GATEWAY, SERVICE_UNAVAILABLE, GATEWAY_TIMEOUT)
             and attempt + 1 < MAX_OVERSEER_ATTEMPTS):
@@ -188,13 +215,13 @@ def url_error_handler(err, attempt, deadline, stop_event):
         return err
     raise err
 
-def judge(petition0, petition1, stop_event):
+def judge(name0, petition0, name1, petition1, stop_event):
     url = OVERSEER_URL
     deadline = time.monotonic() + MAX_OVERSEER_TOTAL
     body = json.dumps({
         "petitions": [
-            {"citizen": "citizen-0", "text": petition0},
-            {"citizen": "citizen-1", "text": petition1},
+            {"citizen": name0, "text": petition0},
+            {"citizen": name1, "text": petition1},
         ]
     }).encode()
 
@@ -237,6 +264,8 @@ def send_and_close(conn, packet, citizen_name):
 
 
 def startup():
+    print(f"Using Overseer: {OVERSEER_URL}")
+
     pending_queue = queue.Queue()
     stop_event = threading.Event()
 
