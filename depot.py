@@ -101,17 +101,14 @@ def handle_terminal(conn, addr, pending_queue):
         conn.close()
 
 def accept_terminals(tcp_sock, pending_queue, stop_event):
-    tcp_sock.settimeout(1.0)
     while not stop_event.is_set():
         try:
             conn, addr = tcp_sock.accept()
-        except (socket.timeout, TimeoutError):
-            continue
         except OSError as e:
             if stop_event.is_set():
                 break
             print(f"Accept error: {e}")
-            stop_event.wait(0.1)    # avoid busy-waiting if an error repeats
+            stop_event.wait(0.1)  # avoids busy-waiting if an error repeats
             continue
 
         t = threading.Thread(
@@ -275,7 +272,7 @@ def startup():
     tcp_sock.listen()
     tcp_port = tcp_sock.getsockname()[1]
 
-    print(f"{DEPOT_NAME} started, listening on IP address {get_local_ip()}")
+    print(f"{DEPOT_NAME} started, listening on IP address {get_local_ip()} (TCP port {tcp_port})")
 
     threading.Thread(
         target=broadcast_offers,
