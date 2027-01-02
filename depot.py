@@ -21,6 +21,10 @@ OVERSEER_IP = "172.30.0.1"
 OVERSEER_URL = os.environ.get("OVERSEER_URL", "http://172.30.0.1:8000/adjudicate")
 #OVERSEER_URL = "http://172.30.0.1:8000/adjudicate"
 DEPOT_NAME = "OfficeDepot"
+# Fake rival configuration
+RIVAL_TIMEOUT = 30.0
+FAKE_RIVAL_NAME = "LazyCitizen"
+WORST_PETITION_FILE = "worst-petition.txt"
 TCP_TIMEOUT = 10.0
 # don't sleep longer than terminals wanna wait
 OVERSEER_TIMEOUT = 10.0
@@ -128,29 +132,93 @@ def is_socket_alive(conn):
         return True
     except OSError:
         return False
+def create_fake_rival():
+    """Create a fake rival using the worst petition file."""
+
+    file_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        WORST_PETITION_FILE
+    )
+
+    with open(file_path, "r", encoding="utf-8") as file:
+        petition_text = file.read().strip()
+
+    if not 1 <= len(petition_text.encode("utf-8")) <= 1024:
+        raise ValueError("Invalid fake rival petition length")
+
+    return None, FAKE_RIVAL_NAME, petition_text
 
 def pair_petitions(pending_queue, stop_event):
+    """Pair real citizens or create a fake rival after a timeout."""
+
     waiting = None
+    deadline = None
+
     while not stop_event.is_set():
-        item = pending_queue.get()
+        try:
+            if waiting is None:
+                item = pending_queue.get(timeout=1.0)
+            else:
+                remaining = max(0, deadline - time.monotonic())
+                item = pending_queue.get(timeout=remaining)
+
+        except queue.Empty:
+            if waiting is None:
+                continue
+
+            if is_socket_alive(waiting[0]):
+                try:
+                    fake_rival = create_fake_rival()
+
+                    print(f"Creating fake rival for {waiting[1]}")
+
+                    threading.Thread(
+                        target=adjudicate_pair,
+                        args=(waiting, fake_rival, stop_event),
+                        daemon=True
+                    ).start()
+
+                except (OSError, ValueError) as e:
+                    print(f"Failed to create fake rival: {e}")
+                    send_and_close(
+                        waiting[0],
+                        pack_verdict(
+                            RESULT_UNAVAILABLE,
+                            FAKE_RIVAL_NAME,
+                            "Fake rival unavailable."
+                        ),
+                        waiting[1]
+                    )
+            else:
+                waiting[0].close()
+
+            waiting = None
+            deadline = None
+            continue
+
         if not is_socket_alive(item[0]):
             item[0].close()
             continue
 
         if waiting is not None and not is_socket_alive(waiting[0]):
-            print(f"Dropping disconnected citizen {waiting[1]} from queue.")
             waiting[0].close()
             waiting = None
+            deadline = None
 
         if waiting is None:
             waiting = item
+            deadline = time.monotonic() + RIVAL_TIMEOUT
+            print(f"Waiting for a rival for {item[1]}")
+
         else:
             first, second = waiting, item
             waiting = None
+            deadline = None
+
             threading.Thread(
                 target=adjudicate_pair,
                 args=(first, second, stop_event),
-                daemon=True,
+                daemon=True
             ).start()
 
 def adjudicate_pair(first, second, stop_event):
@@ -253,6 +321,12 @@ def judge(name0, petition0, name1, petition1, stop_event):
     raise last_err or RuntimeError("Overseer request failed")
 
 def send_and_close(conn, packet, citizen_name):
+    """Send a verdict and close the TCP connection."""
+
+    # A fake rival has no TCP connection.
+    if conn is None:
+        return
+
     try:
         conn.settimeout(TCP_TIMEOUT)    # if client stalled kill its thread
         conn.sendall(packet)
