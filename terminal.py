@@ -64,8 +64,29 @@ def print_verdict(result, rival_name, rationale):
     elif result == RESULT_UNAVAILABLE:
         print(f"UNAVAILABLE\nRationale: {rationale}")
 
+def print_statistics(granted, denied, unavailable):
+    """Display cumulative session statistics."""
+
+    total = granted + denied + unavailable
+    decided = granted + denied
+
+    win_rate = (granted / decided * 100) if decided > 0 else 0
+
+    print("\n--- Session Statistics ---")
+    print(f"Total petitions: {total}")
+    print(f"Granted: {granted}")
+    print(f"Denied: {denied}")
+    print(f"Unavailable: {unavailable}")
+    print(f"Win rate: {win_rate:.2f}%")
+    print("--------------------------\n")
 
 def startup():
+
+    # Session statistics
+    granted = 0
+    denied = 0
+    unavailable = 0
+
     while True:
         payload = get_petition_payload()
         print("Terminal started, listening for offers...")
@@ -75,7 +96,19 @@ def startup():
 
         if verdict is not None:
             print_verdict(*verdict)
+            # Update session statistics
+            result = verdict[0]
 
+            if result == RESULT_GRANTED:
+                granted += 1
+
+            elif result == RESULT_DENIED:
+                denied += 1
+
+            elif result == RESULT_UNAVAILABLE:
+                unavailable += 1
+                
+            print_statistics(granted, denied, unavailable)
 if __name__ == '__main__':
     try:
         startup()
