@@ -1,6 +1,10 @@
+"""Depot server for petition discovery, pairing, and Overseer adjudication."""
+
 import json
 import time
-import urllib.error, urllib.request, urllib.parse
+import urllib.error
+import urllib.request
+import urllib.parse
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import socket
@@ -19,7 +23,6 @@ from protocol import (
 
 OVERSEER_IP = "172.30.0.1"
 OVERSEER_URL = os.environ.get("OVERSEER_URL", "http://172.30.0.1:8000/adjudicate")
-#OVERSEER_URL = "http://172.30.0.1:8000/adjudicate"
 DEPOT_NAME = "OfficeDepot"
 # Fake rival configuration
 RIVAL_TIMEOUT = 30.0
@@ -40,7 +43,14 @@ GATEWAY_TIMEOUT = 504
 
 
 def parse_retry_after(value):
-    """Parse HTTP Retry-After header (seconds or HTTP-date) into delay in seconds."""
+    """Parse an HTTP Retry-After header into a delay in seconds.
+
+    Args:
+        value: Header value containing seconds or an HTTP-date.
+
+    Returns:
+        float | None: Non-negative delay, or ``None`` if parsing fails.
+    """
     if not value:
         return None
     try:
@@ -56,7 +66,14 @@ def parse_retry_after(value):
         return None
 
 def extract_error_message(http_err):
-    """Read {"error": "..."} from an HTTPError body if present."""
+    """Extract a concise message from an HTTPError response.
+
+    Args:
+        http_err: HTTP error raised by urllib.
+
+    Returns:
+        str: JSON error text, raw response text, or the exception string.
+    """
     try:
         raw = http_err.read().decode("utf-8", errors="replace")
         data = json.loads(raw)
@@ -67,7 +84,11 @@ def extract_error_message(http_err):
         return str(http_err)
 
 def get_local_ip():
-    """Find the container's outbound IPv4 address (falls back to 0.0.0.0)."""
+    """Return the local outbound IPv4 address, if available.
+
+    Returns:
+        str: Outbound IPv4 address, or ``0.0.0.0`` when detection fails.
+    """
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect((OVERSEER_IP, 8000))
@@ -77,9 +98,17 @@ def get_local_ip():
 
 
 def broadcast_offers(tcp_port, depot_name, stop_event):
+    """Periodically broadcast this Depot's discovery offer over UDP.
+
+    Args:
+        tcp_port: TCP port on which clients should connect.
+        depot_name: Human-readable Depot name.
+        stop_event: Event used to stop the broadcast loop.
+    """
     packet = pack_offer(tcp_port, depot_name)
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        # Broadcast is used only for local discovery; TCP carries petitions.
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
         while not stop_event.is_set():
@@ -92,6 +121,13 @@ def broadcast_offers(tcp_port, depot_name, stop_event):
 
 
 def handle_terminal(conn, addr, pending_queue):
+    """Receive one petition and place it in the pairing queue.
+
+    Args:
+        conn: Accepted Terminal TCP connection.
+        addr: Peer address tuple reported by accept().
+        pending_queue: Thread-safe queue shared with the pairing thread.
+    """
     try:
         # not waiting for a stalled client
         conn.settimeout(TCP_TIMEOUT)
@@ -105,6 +141,13 @@ def handle_terminal(conn, addr, pending_queue):
         conn.close()
 
 def accept_terminals(tcp_sock, pending_queue, stop_event):
+    """Accept Terminal connections and handle each one in a daemon thread.
+
+    Args:
+        tcp_sock: Listening TCP server socket.
+        pending_queue: Thread-safe queue shared with the pairing thread.
+        stop_event: Event used to stop accepting connections.
+    """
     while not stop_event.is_set():
         try:
             conn, addr = tcp_sock.accept()
@@ -112,7 +155,8 @@ def accept_terminals(tcp_sock, pending_queue, stop_event):
             if stop_event.is_set():
                 break
             print(f"Accept error: {e}")
-            stop_event.wait(0.1)  # avoids busy-waiting if an error repeats
+            # Back off briefly if accept repeatedly fails instead of busy-waiting.
+            stop_event.wait(0.1)
             continue
 
         t = threading.Thread(
@@ -124,7 +168,14 @@ def accept_terminals(tcp_sock, pending_queue, stop_event):
 
 
 def is_socket_alive(conn):
-    """Return False if the Terminal already closed or reset the TCP connection."""
+    """Return whether a TCP peer appears to still be connected.
+
+    Args:
+        conn: Connected TCP socket.
+
+    Returns:
+        bool: ``False`` after a peer close/reset; ``True`` otherwise.
+    """
     try:
         readable, _, _ = select.select([conn], [], [], 0)
         if readable:
@@ -133,7 +184,15 @@ def is_socket_alive(conn):
     except OSError:
         return False
 def create_fake_rival():
-    """Create a fake rival using the worst petition file."""
+    """Create a fake rival using the configured worst petition.
+
+    Returns:
+        tuple[None, str, str]: Fake-rival connection placeholder, name, and text.
+
+    Raises:
+        OSError: If the petition file cannot be read.
+        ValueError: If the petition length is invalid.
+    """
 
     file_path = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
@@ -149,7 +208,16 @@ def create_fake_rival():
     return None, FAKE_RIVAL_NAME, petition_text
 
 def pair_petitions(pending_queue, stop_event):
-    """Pair real citizens or create a fake rival after a timeout."""
+    """Pair queued petitions or create a fake rival after 30 seconds.
+
+    The queue is thread-safe because connection handlers and the pairing thread
+    run concurrently. A live first petitioner waits for another petition; if
+    none arrives by ``RIVAL_TIMEOUT``, a fake rival is used.
+
+    Args:
+        pending_queue: Thread-safe queue of petition tuples.
+        stop_event: Event used to stop the pairing loop.
+    """
 
     waiting = None
     deadline = None
@@ -222,6 +290,13 @@ def pair_petitions(pending_queue, stop_event):
             ).start()
 
 def adjudicate_pair(first, second, stop_event):
+    """Adjudicate one pair and send each citizen its verdict.
+
+    Args:
+        first: First petition tuple containing connection, name, and text.
+        second: Second petition tuple containing connection, name, and text.
+        stop_event: Event passed to the Overseer request logic.
+    """
     conn0, name0, text0 = first
     conn1, name1, text1 = second
 
@@ -245,7 +320,18 @@ def adjudicate_pair(first, second, stop_event):
 
 
 def wait_before_retry(delay, deadline, stop_event, err):
-    """Sleep up to delay if within deadline; raise err if out of time or shutting down."""
+    """Wait for a retry delay while respecting the overall deadline.
+
+    Args:
+        delay: Requested retry delay in seconds.
+        deadline: Absolute monotonic deadline for Overseer attempts.
+        stop_event: Event indicating that the Depot is shutting down.
+        err: Exception to raise if the deadline or shutdown is reached.
+
+    Raises:
+        Exception: The supplied ``err`` when the deadline cannot be respected.
+        RuntimeError: If shutdown is requested while waiting.
+    """
     remaining = deadline - time.monotonic()
     if delay >= remaining:
         raise err
@@ -253,7 +339,21 @@ def wait_before_retry(delay, deadline, stop_event, err):
         raise RuntimeError(f"{DEPOT_NAME} shutting down")
 
 def http_error_handler(err, url, attempt, deadline, stop_event):
-    """Inspect HTTPError, wait/redirect if retryable, and return (next_url, last_err)."""
+    """Handle an HTTPError and return the next URL or raise.
+
+    Args:
+        err: HTTP error returned by urllib.
+        url: URL used for the failed request.
+        attempt: Zero-based Overseer attempt index.
+        deadline: Absolute monotonic deadline for all attempts.
+        stop_event: Event indicating that the Depot is shutting down.
+
+    Returns:
+        tuple[str, Exception]: Next URL and the recorded error.
+
+    Raises:
+        Exception: For terminal HTTP errors or exhausted retry time.
+    """
     err_msg = extract_error_message(err)
     retry_after = parse_retry_after(err.headers.get("Retry-After"))
     location = err.headers.get("Location")
@@ -275,7 +375,20 @@ def http_error_handler(err, url, attempt, deadline, stop_event):
     raise last_err
 
 def url_error_handler(err, attempt, deadline, stop_event):
-    """Log network/timeout error, back off if retries remain, and return last_err."""
+    """Handle a network or timeout error and optionally schedule a retry.
+
+    Args:
+        err: Network or timeout exception.
+        attempt: Zero-based Overseer attempt index.
+        deadline: Absolute monotonic deadline for all attempts.
+        stop_event: Event indicating that the Depot is shutting down.
+
+    Returns:
+        Exception: The error recorded for a retry.
+
+    Raises:
+        Exception: The supplied error after retry attempts are exhausted.
+    """
     print(f"Overseer network error (attempt {attempt + 1}/{MAX_OVERSEER_ATTEMPTS}): {err}")
     if attempt + 1 < MAX_OVERSEER_ATTEMPTS:
         wait_before_retry(float(2 ** attempt), deadline, stop_event, err)
@@ -283,6 +396,25 @@ def url_error_handler(err, attempt, deadline, stop_event):
     raise err
 
 def judge(name0, petition0, name1, petition1, stop_event):
+    """Ask the Overseer to decide a petition pair over HTTP.
+
+    Requests use a finite attempt count and overall deadline. Retryable HTTP
+    and network failures use exponential backoff, while the response format is
+    validated before a verdict is returned.
+
+    Args:
+        name0: Name of the first citizen.
+        petition0: First petition text.
+        name1: Name of the second citizen.
+        petition1: Second petition text.
+        stop_event: Event indicating that the Depot is shutting down.
+
+    Returns:
+        tuple[int, str]: Winning petition index and rationale text.
+
+    Raises:
+        Exception: If requests fail, exhaust retries, or return invalid data.
+    """
     url = OVERSEER_URL
     deadline = time.monotonic() + MAX_OVERSEER_TOTAL
     body = json.dumps({
@@ -321,7 +453,13 @@ def judge(name0, petition0, name1, petition1, stop_event):
     raise last_err or RuntimeError("Overseer request failed")
 
 def send_and_close(conn, packet, citizen_name):
-    """Send a verdict and close the TCP connection."""
+    """Send a verdict on a TCP connection and always close the socket.
+
+    Args:
+        conn: Citizen TCP socket, or ``None`` for a fake rival.
+        packet: Encoded verdict packet.
+        citizen_name: Citizen name used for error reporting.
+    """
 
     # A fake rival has no TCP connection.
     if conn is None:
@@ -337,6 +475,11 @@ def send_and_close(conn, packet, citizen_name):
 
 
 def startup():
+    """Start UDP discovery, petition pairing, and Terminal acceptance.
+
+    The accept loop runs in the main thread while discovery and pairing use
+    daemon threads. Shutdown is signaled before the listening socket closes.
+    """
     print(f"Using Overseer: {OVERSEER_URL}")
 
     pending_queue = queue.Queue()

@@ -1,3 +1,5 @@
+"""Regression tests for petition disconnect and pairing behavior."""
+
 import queue
 import socket
 import threading
@@ -9,6 +11,11 @@ import depot
 
 
 def tcp_socket_pair():
+    """Create a connected loopback TCP server/client socket pair.
+
+    Returns:
+        tuple[socket.socket, socket.socket]: Accepted server and client sockets.
+    """
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", 0))
@@ -21,7 +28,19 @@ def tcp_socket_pair():
 
 
 class PairPetitionsTests(unittest.TestCase):
+    """Exercise Depot pairing behavior with real loopback TCP sockets."""
+
     def run_pairer(self, pending_queue, stop_event, timeout=1.0):
+        """Start the pairing worker and register cleanup for the test.
+
+        Args:
+            pending_queue: Queue supplied to the pairing worker.
+            stop_event: Event used to stop the worker.
+            timeout: Retained for compatibility; currently unused.
+
+        Returns:
+            threading.Thread: The started pairing worker.
+        """
         thread = threading.Thread(
             target=depot.pair_petitions,
             args=(pending_queue, stop_event),
@@ -32,11 +51,13 @@ class PairPetitionsTests(unittest.TestCase):
         return thread
 
     def stop_pairer(self, thread, stop_event):
+        """Stop a pairing worker and assert that it exits."""
         stop_event.set()
         thread.join(timeout=2.0)
         self.assertFalse(thread.is_alive())
 
     def test_disconnect_before_timeout_does_not_create_fake_rival(self):
+        """A disconnected petitioner must not trigger fake-rival creation."""
         pending_queue = queue.Queue()
         stop_event = threading.Event()
         server, client = tcp_socket_pair()
@@ -59,6 +80,7 @@ class PairPetitionsTests(unittest.TestCase):
             send_and_close.assert_not_called()
 
     def test_pairer_continues_and_pairs_live_clients_after_disconnect(self):
+        """The pairing worker must continue after processing a disconnect."""
         pending_queue = queue.Queue()
         stop_event = threading.Event()
         disconnected_server, disconnected_client = tcp_socket_pair()
@@ -78,6 +100,7 @@ class PairPetitionsTests(unittest.TestCase):
         pair_result = {}
 
         def record_pair(first, second, _stop_event):
+            """Record the pair selected by the pairing worker."""
             pair_result["first"] = first
             pair_result["second"] = second
             paired.set()
@@ -99,6 +122,7 @@ class PairPetitionsTests(unittest.TestCase):
             self.assertEqual(pair_result["second"][1:], ("Second", "petition two"))
 
     def test_live_waiter_still_creates_fake_rival_after_timeout(self):
+        """A live waiter must still receive a fake rival after the timeout."""
         pending_queue = queue.Queue()
         stop_event = threading.Event()
         server, client = tcp_socket_pair()

@@ -1,6 +1,10 @@
 
+"""Binary protocol helpers for the Hackathon petition application.
+
+Packets use fixed-width structs and network byte order ("!") throughout.
+"""
+
 import struct
-import socket
 
 # Protocol identification
 MAGIC_COOKIE = 0xabcddcba
@@ -23,12 +27,21 @@ RESULT_DENIED = 0x0
 RESULT_UNAVAILABLE = 0xF
 
 # Binary packet formats
+# Struct fields are encoded in network byte order (big-endian).
 OFFER_FORMAT = "!IBH32s"
 PETITION_FORMAT = "!IB32sH"
 VERDICT_FORMAT = "!IBB32sH"
 
 def pack_offer(tcp_port, depot_name):
-    """Encode a depot offer into a binary packet."""
+    """Encode a Depot TCP port and name into an offer packet.
+
+    Args:
+        tcp_port: TCP port on which the Depot is listening.
+        depot_name: Human-readable Depot name.
+
+    Returns:
+        bytes: The encoded offer packet.
+    """
 
     name_bytes = encode_name(depot_name)
 
@@ -42,7 +55,17 @@ def pack_offer(tcp_port, depot_name):
 
 
 def unpack_offer(data):
-    """Decode and validate a received offer packet."""
+    """Decode and validate an offer packet.
+
+    Args:
+        data: Raw UDP payload containing an offer.
+
+    Returns:
+        tuple[int, str]: The advertised TCP port and Depot name.
+
+    Raises:
+        ValueError: If the packet size, cookie, or message type is invalid.
+    """
 
     if len(data) != struct.calcsize(OFFER_FORMAT):
         raise ValueError("Invalid offer packet size")
@@ -63,7 +86,18 @@ def unpack_offer(data):
 
 
 def pack_petition(citizen_name, petition_text):
-    """Encode a citizen petition into a binary packet."""
+    """Encode a citizen petition into a binary packet.
+
+    Args:
+        citizen_name: Name of the petitioning citizen.
+        petition_text: Petition text to encode.
+
+    Returns:
+        bytes: The encoded petition packet.
+
+    Raises:
+        ValueError: If the petition is outside the permitted byte length.
+    """
 
     name_bytes = encode_name(citizen_name)
     text_bytes = petition_text.encode("utf-8")
@@ -83,7 +117,17 @@ def pack_petition(citizen_name, petition_text):
 
 
 def unpack_petition(data):
-    """Decode and validate a received petition packet."""
+    """Decode and validate a petition packet.
+
+    Args:
+        data: Raw TCP data containing one complete petition.
+
+    Returns:
+        tuple[str, str]: The citizen name and petition text.
+
+    Raises:
+        ValueError: If the packet is malformed or has inconsistent lengths.
+    """
 
     header_size = struct.calcsize(PETITION_FORMAT)
 
@@ -115,7 +159,19 @@ def unpack_petition(data):
 
 
 def pack_verdict(result, rival_name, rationale):
-    """Encode a verdict into a binary packet."""
+    """Encode a verdict into a binary packet.
+
+    Args:
+        result: Granted, denied, or unavailable result code.
+        rival_name: Name of the rival citizen or fake rival.
+        rationale: Overseer rationale text.
+
+    Returns:
+        bytes: The encoded verdict packet.
+
+    Raises:
+        ValueError: If the result or rationale length is invalid.
+    """
 
     if result not in (RESULT_GRANTED, RESULT_DENIED,
                       RESULT_UNAVAILABLE):
@@ -140,7 +196,17 @@ def pack_verdict(result, rival_name, rationale):
 
 
 def unpack_verdict(data):
-    """Decode and validate a received verdict packet."""
+    """Decode and validate a verdict packet.
+
+    Args:
+        data: Raw TCP data containing one complete verdict.
+
+    Returns:
+        tuple[int, str, str]: Result code, rival name, and rationale.
+
+    Raises:
+        ValueError: If the packet is malformed or has inconsistent lengths.
+    """
 
     header_size = struct.calcsize(VERDICT_FORMAT)
 
@@ -173,7 +239,22 @@ def unpack_verdict(data):
 
 
 def recv_exact(sock, size):
-    """Receive exactly size bytes from a TCP socket."""
+    """Receive exactly ``size`` bytes from a TCP stream.
+
+    TCP preserves byte order but not message boundaries, so the function loops
+    until the requested number of bytes is received.
+
+    Args:
+        sock: Connected TCP socket.
+        size: Exact number of bytes to receive.
+
+    Returns:
+        bytes: The requested bytes.
+
+    Raises:
+        ValueError: If ``size`` is negative.
+        ConnectionError: If the peer closes before enough bytes arrive.
+    """
 
     if size < 0:
         raise ValueError("Invalid receive size")
@@ -195,7 +276,18 @@ def recv_exact(sock, size):
 
 
 def recv_petition(sock):
-    """Receive and decode a complete petition from TCP."""
+    """Receive and decode one complete petition from a TCP stream.
+
+    Args:
+        sock: Connected TCP socket.
+
+    Returns:
+        tuple[str, str]: The citizen name and petition text.
+
+    Raises:
+        ConnectionError: If the peer closes before the packet is complete.
+        ValueError: If the received packet is malformed.
+    """
 
     header_size = struct.calcsize(PETITION_FORMAT)
 
@@ -220,7 +312,18 @@ def recv_petition(sock):
 
 
 def recv_verdict(sock):
-    """Receive and decode a complete verdict from TCP."""
+    """Receive and decode one complete verdict from a TCP stream.
+
+    Args:
+        sock: Connected TCP socket.
+
+    Returns:
+        tuple[int, str, str]: Result code, rival name, and rationale.
+
+    Raises:
+        ConnectionError: If the peer closes before the packet is complete.
+        ValueError: If the received packet is malformed.
+    """
 
     header_size = struct.calcsize(VERDICT_FORMAT)
 
@@ -246,7 +349,14 @@ def recv_verdict(sock):
 
 
 def encode_name(name):
-    """Encode and truncate a name without breaking UTF-8."""
+    """Encode a name and truncate it without splitting a UTF-8 character.
+
+    Args:
+        name: Human-readable name to encode.
+
+    Returns:
+        bytes: UTF-8 bytes truncated to the protocol name limit.
+    """
 
     name_bytes = name.encode("utf-8")
 
