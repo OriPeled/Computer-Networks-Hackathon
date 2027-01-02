@@ -9,7 +9,9 @@ from protocol import (
     recv_verdict,
 )
 
-TCP_TIMEOUT = 10.0 # sec
+# Network timeout configuration (in seconds)
+TCP_TIMEOUT = 10.0
+VERDICT_TIMEOUT = 70.0
 
 
 def get_petition_payload():
@@ -44,9 +46,11 @@ def look_for_depot():
             return server_ip, tcp_port
 
 def wait_for_verdict(server_ip, tcp_port, payload):
+    """Send a petition and wait for the depot's verdict."""
     try:
         with socket.create_connection((server_ip, tcp_port), TCP_TIMEOUT) as sock:
             sock.sendall(payload)
+            sock.settimeout(VERDICT_TIMEOUT)
             return recv_verdict(sock)
     except (OSError, ValueError, EOFError) as e:
         print(f"Failed while waiting for verdict: {e}")
